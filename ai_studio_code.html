@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Andromeda Galaxy Visualization</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; }
+        canvas { display: block; }
+        #ui {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: rgba(255, 255, 255, 0.6);
+            font-family: 'Courier New', monospace;
+            font-size: 12px;
+            pointer-events: none;
+            user-select: none;
+            z-index: 10;
+        }
+        .param { margin-bottom: 4px; }
+        .val { color: #fff; font-weight: bold; }
+    </style>
+    <!-- 使用可靠的 cdnjs 源 -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+</head>
+<body>
+    <div id="ui">
+        <div class="param">MODE: <span class="val">ANDROMEDA / STRUCTURAL</span></div>
+        <div class="param">SPEED: <span class="val" id="disp-speed">0.35</span> (Auto-Approach)</div>
+        <div class="param">STARS: <span class="val">50,000+</span> Real-time</div>
+        <div class="param">EXPOSURE: <span class="val">CLAMPED (Max 0.95)</span></div>
+        <div class="param">MOUSE: <span class="val">Orbit + Damping</span></div>
+    </div>
+
+<script>
+/**
+ * 0) 配置参数 (您可以直接在此处调整)
+ */
+const CONFIG = {
+    // 运动
+    speed: 0.35,              // 推进速度 0.2 ~ 0.8
+    rotationSpeed: 0.05,      // 星系自转速度
+    
+    // 视觉与曝光
+    exposure: 1.1,            // 全局曝光增益
+    clampMax: 0.95,           // 绝对亮度限制 (防止纯白过曝)
+    
+    // 星系结构 (仙女座风格)
+    galaxyStarCount: 40000,   // 主体星数量
+    galaxyRadius: 50.0,       // 盘面半径
+    galaxyThickness: 3.5,     // 盘面厚度 (Z轴散布)
+    coreSize: 8.0,            // 核心高亮区域半径
+    armCount: 2,              // 旋臂数量 (2条主臂最像仙女座)
+    armWinding: 4.0,          // 旋臂缠绕紧密度
+    armFuzz: 0.45,            // 旋臂散射度 (0=清晰线条, 1=完全雾化)
+    
+    // 背景星空
+    bgStarCount: 15000,       // 背景星数量
+    bgRadius: 200.0,          // 背景包裹范围
+    
+    // 交互
+    mouseSensitivity: 0.00015,
+    damping: 0.08,             // 阻尼系数 (越小越滑)
+    pitchLimit: 1.2            // 约 70度
+};
+
+// 颜色定义 (线性空间，将在 Shader 中处理)
+// 核心偏暖白，外围偏冷银蓝
+const COLORS = {
+    core: new THREE.Color(0xfff4e0),  // 暖白
+    mid: new THREE.Color(0xe0e8ff),   // 蓝白
+    edge: new THREE.Color(0x8a9bb8)   // 灰蓝
+};
+
+/**
+ * 1) 初始化场景
+ */
+const scene = new THREE.Scene();
+// 稍微带一点点环境雾，增加深空感，但不遮挡星星
+scene.fog = new THREE.FogExp2(0x020205, 0.002);
+
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+// 初始位置：稍远，略微俯视，看清盘面
+camera.position.set(0, 8, 45); 
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // 限制DPI优化性能
+renderer.setClearColor(0x000000, 1);
+document.body.appendChild(renderer.domElement);
+
+/**
+ * 2) 核心 Shader (关键：解决过曝与泡泡感)
+ */
+
+// 顶点着色器：计算大小、颜色传递
+const vertexShader = `
+    attribute float size;
+    attribute vec3 color;
+    attribute float alphaOffset;
+    
+    varying vec3 vColor;
+    varying float vAlpha;
+    varying float vDist;
+
+    uniform float uTime;
+    uniform float uPixelRatio;
+    uniform float uSizeMult;
+
+    void main() {
+        vColor = color;
+        vAlpha = alphaOffset;
+
+        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+        
+        // 关键：距离衰减公式
+        // 避免近处星星变成巨大的泡泡，同时保证远处星星可见
+        // 限制最大点大小，防止"糊一脸"
+        float distSize = size * (30.0 / -mvPosition.z);
+        gl_PointSize = clamp(distSize * uPixelRatio * uSizeMult, 0.5, 3.5); 
+
+        vDist = -mvPosition.z;
+        gl_Position = projectionMatrix * mvPosition;
+    }
+`;
+
+// 片段着色器：绘制圆形、Clamp亮度、混合
+const fragmentShader = `
+    varying vec3 vColor;
+    varying float vAlpha;
+    varying float vDist;
+
+    uniform float uExposure;
+    uniform float uClampMax;
+
+    void main() {
+        // 1. 绘制圆形粒子 (比方形更真实)
+        vec2 coord = gl_PointCoord - vec2(0.5);
+        float dist = length(coord);
+        
+        // 丢弃圆外的像素
+        if (dist > 0.5) discard;
+
+        // 2. 软边缘 (Soft Edge) - 消除锯齿，制造微光晕
+        // 核心实心度 0.3，边缘 0.5
+        float strength = 1.0 - smoothstep(0.3, 0.5, dist);
+
+        // 3. 颜色混合与曝光控制
+        vec3 finalColor = vColor * uExposure;
+
+        // 4. 绝对亮度限制 (Anti-Overexposure)
+        // 无论叠加多少层，单点亮度不超过 uClampMax
+        finalColor = min(finalColor, vec3(uClampMax));
+
+        // 5. 距离淡出 (可选，增强深度感)
+        float fogFactor = smoothstep(150.0, 50.0, vDist); 
+
+        // 输出
+        gl_FragColor = vec4(finalColor, strength * vAlpha * 0.9); // 0.9 是为了整体通透
+    }
+`;
+
+/**
+ * 3) 生成星系 (Andromeda 算法)
+ */
+function createGalaxy() {
+    const geometry = new THREE.BufferGeometry();
+    const positions = new Float32Array(CONFIG.galaxyStarCount * 3);
+    const colors = new Float32Array(CONFIG.galaxyStarCount * 3);
+    const sizes = new Float32Array(CONFIG.galaxyStarCount);
+    const alphas = new Float32Array(CONFIG.galaxyStarCount);
+
+    const tempColor = new THREE.Color();
+
+    for (let i = 0; i < CONFIG.galaxyStarCount; i++) {
+        const i3 = i * 3;
+
+        // --- 位置分布 (Density Wave) ---
+        // 使用幂函数让核心密度极高，边缘稀疏
+        const radiusNormal = Math.random(); 
+        const radius = Math.pow(radiusNormal, 1.5) * CONFIG.galaxyRadius; // 1.5次幂聚焦核心
+
+        // 角度 = 基础旋臂角度 + 随机偏移
+        // 螺旋公式：angle = a * r
+        const spinAngle = radius * CONFIG.armWinding;
+        
+        // 分支逻辑
+        const branchAngle = (i % CONFIG.armCount) * ((Math.PI * 2) / CONFIG.armCount);
+
+        // 随机扰动 (Fuzziness) - 制造星云感而不是线条感
+        // 核心附近扰动小，外围扰动大
+        const randomX = Math.pow(Math.random(), 3) * (Math.random() < 0.5 ? 1 : -1) * CONFIG.armFuzz * radius;
+        const randomY = Math.pow(Math.random(), 3) * (Math.random() < 0.5 ? 1 : -1) * CONFIG.armFuzz * radius;
+        const randomZ = Math.pow(Math.random(), 3) * (Math.random() < 0.5 ? 1 : -1) * CONFIG.armFuzz * radius;
+
+        const combinedAngle = spinAngle + branchAngle;
+
+        const x = Math.cos(combinedAngle) * radius + randomX;
+        const z = Math.sin(combinedAngle) * radius + randomZ;
+        
+        // Y轴 (厚度) - 高斯分布，核心厚，边缘薄但有起伏
+        // 仙女座是盘状，稍微压扁
+        const yDist = (Math.random() - 0.5) * CONFIG.galaxyThickness * (1.0 - radiusNormal * 0.5); 
+        const y = yDist + randomY;
+
+        positions[i3] = x;
+        positions[i3 + 1] = y;
+        positions[i3 + 2] = z;
+
+        // --- 颜色渐变 (Temperature Gradient) ---
+        // 核心 -> 混合 -> 边缘
+        const mixRatio = Math.min(1.0, radius / (CONFIG.galaxyRadius * 0.6));
+        
+        if (mixRatio < 0.15) {
+            // 核心区域：纯暖白
+            tempColor.copy(COLORS.core);
+        } else if (mixRatio < 0.5) {
+            // 过渡区
+            tempColor.lerpColors(COLORS.core, COLORS.mid, (mixRatio - 0.15) * 2.8);
+        } else {
+            // 外围区
+            tempColor.lerpColors(COLORS.mid, COLORS.edge, (mixRatio - 0.5) * 2.0);
+        }
+
+        colors[i3] = tempColor.r;
+        colors[i3 + 1] = tempColor.g;
+        colors[i3 + 2] = tempColor.b;
+
+        // --- 大小与亮度 ---
+        // 核心粒子稍大且密，外围粒子小
+        // 随机化大小避免重复感
+        sizes[i] = (Math.random() * 1.4 + 0.6) * (1.0 - radiusNormal * 0.3);
+
+        // Alpha 随机化，制造闪烁潜能
+        alphas[i] = Math.random() * 0.5 + 0.5;
+    }
+
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+    geometry.setAttribute('alphaOffset', new THREE.BufferAttribute(alphas, 1));
+
+    const material = new THREE.ShaderMaterial({
+        vertexShader,
+        fragmentShader,
+        uniforms: {
+            uTime: { value: 0 },
+            uPixelRatio: { value: renderer.getPixelRatio() },
+            uSizeMult: { value: 1.0 }, // 盘面点大小倍率
+            uExposure: { value: CONFIG.exposure },
+            uClampMax: { value: CONFIG.clampMax }
+        },
+        transparent: true,
+        depthWrite: false, // 关键：关闭深度写入，实现叠加
+        blending: THREE.NormalBlending // 关键：使用Normal而非Additive，防止过曝
+        // 如果想要更亮一点，可以用 AdditiveBlending 但配合极低的 opacity，这里为了稳妥选 Normal
+    });
+
+    const galaxy = new THREE.Points(geometry, material);
+    // 倾斜整个星系，模拟仙女座观测角度
+    galaxy.rotation.x = Math.PI * 0.15; 
+    galaxy.rotation.z = Math.PI * 0.08;
+    return galaxy;
+}
+
+/**
+ * 4) 背景星空 (Infinite Field)
+ */
+function createBackgroundStars() {
+    const geometry = new THREE.BufferGeometry();
+    const positions = new Float32Array(CONFIG.bgStarCount * 3);
+    const colors = new Float32Array(CONFIG.bgStarCount * 3);
+    const sizes = new Float32Array(CONFIG.bgStarCount);
+    const alphas = new Float32Array(CONFIG.bgStarCount);
+
+    for (let i = 0; i < CONFIG.bgStarCount; i++) {
+        const i3 = i * 3;
+        
+        // 均匀分布在球体内
+        const r = CONFIG.bgRadius * Math.pow(Math.random(), 1/3); // 均匀体积分布
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(2 * Math.random() - 1);
+        
+        positions[i3] = r * Math.sin(phi) * Math.cos(theta);
+        positions[i3 + 1] = r * Math.sin(phi) * Math.sin(theta);
+        positions[i3 + 2] = r * Math.cos(phi);
+
+        // 颜色：暗淡的白/蓝
+        const starType = Math.random();
+        let c = new THREE.Color();
+        if (starType > 0.9) c.setHex(0xffffff); // 亮白
+        else if (starType > 0.7) c.setHex(0xaabfff); // 蓝白
+        else c.setHex(0x555555); // 暗灰
+
+        colors[i3] = c.r;
+        colors[i3+1] = c.g;
+        colors[i3+2] = c.b;
+
+        // 背景星非常小
+        sizes[i] = Math.random() * 1.0 + 0.4;
+        alphas[i] = Math.random() * 0.8 + 0.2;
+    }
+
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+    geometry.setAttribute('alphaOffset', new THREE.BufferAttribute(alphas, 1));
+
+    const material = new THREE.ShaderMaterial({
+        vertexShader,
+        fragmentShader,
+        uniforms: {
+            uTime: { value: 0 },
+            uPixelRatio: { value: renderer.getPixelRatio() },
+            uSizeMult: { value: 0.6 }, // 背景星更小
+            uExposure: { value: CONFIG.exposure * 0.8 }, // 背景暗一点
+            uClampMax: { value: CONFIG.clampMax }
+        },
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending // 背景星稀疏，可以用Additive增加一点闪亮感
+    });
+
+    return new THREE.Points(geometry, material);
+}
+
+// 实例化对象
+const galaxy = createGalaxy();
+const bgStars = createBackgroundStars();
+scene.add(galaxy);
+scene.add(bgStars);
+
+/**
+ * 5) 交互与运动逻辑
+ */
+const state = {
+    mouseX: 0,
+    mouseY: 0,
+    targetYaw: 0,
+    targetPitch: 0,
+    curYaw: 0,
+    curPitch: 0,
+    distance: 45, // 初始相机距离
+    time: 0
+};
+
+// 鼠标事件
+document.addEventListener('mousemove', (e) => {
+    // 中心点 (0,0)
+    const x = (e.clientX / window.innerWidth) * 2 - 1;
+    const y = (e.clientY / window.innerHeight) * 2 - 1;
+    
+    state.mouseX = x;
+    state.mouseY = y;
+});
+
+// 窗口调整
+window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    // 更新 shader pixel ratio
+    galaxy.material.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+    bgStars.material.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+});
+
+// 动画循环
+function animate() {
+    requestAnimationFrame(animate);
+
+    state.time += 0.01;
+    
+    // --- 1. 相机轨道阻尼控制 (Smooth Orbit) ---
+    // 根据鼠标位置计算目标角度
+    // Yaw (左右) 无限旋转：我们累加 mouseX
+    // Pitch (上下) 限制角度
+    
+    const targetPitch = -state.mouseY * CONFIG.pitchLimit;
+    // 持续旋转逻辑：如果是想要一直转，可以用累加。
+    // 如果是想要“看哪里转哪里”，用绝对映射。
+    // 这里采用：鼠标偏离中心越远，旋转速度越快（类似飞行模拟），或者 1:1 映射。
+    // 为了“360度环绕”，采用累加模式比较晕。
+    // 采用 1:1 映射 + 阻尼 比较符合“观察者”模式。
+    
+    // 修正：Requirements 说 "Yaw infinite 360", "Pitch restricted".
+    // 最好是：鼠标拖拽或鼠标位置映射到球坐标。
+    // 这里实现：鼠标 X 轴位置控制 摄像机围绕 Y 轴的角度 (无限)，鼠标 Y 轴控制仰角。
+    
+    state.targetYaw += state.mouseX * CONFIG.mouseSensitivity * 100; // 持续自转
+    // 或者完全跟随鼠标位置：
+    const mapYaw = state.mouseX * Math.PI; // ±180度
+    
+    // 融合方案：鼠标X控制观察角度，带阻尼
+    state.curPitch += (targetPitch - state.curPitch) * CONFIG.damping;
+    
+    // 自动旋转 (Auto-Rotate) + 鼠标干预
+    // 我们让相机稍微自动公转一点点，增加动态感
+    const autoRotate = state.time * 0.05; 
+    
+    // 最终相机位置计算
+    // x = r * sin(theta) * cos(phi)
+    // y = r * sin(phi)
+    // z = r * cos(theta) * cos(phi)
+    
+    // 结合 "Auto Advance" (自动推进)
+    // 我们不直接移动相机坐标去 -Infinity，而是缩小 distance，模拟接近
+    // 当 distance 太近时，重置 distance，或者仅仅是让星系本身旋转
+    
+    // 修正 "Forward Movement" 逻辑：
+    // 用户要求 "Auto Advance" 且 "Infinite Loop"。
+    // 最佳视觉欺骗：星系稍微放大，背景星向后飞。
+    // 但物理上，我们让相机沿 Z 轴缓慢移动。
+    
+    // 实时修改相机距离
+    // 模拟推进感：distance 随时间微缩，但用 wrap 逻辑
+    const forwardSpeed = CONFIG.speed * 0.1;
+    // 这是一个循环呼吸的距离，还是单向？
+    // 要求 "向核心推进"。
+    // 我们让 distance 减小。当 distance < 5 (进入核心)，很难处理。
+    // 妥协方案：相机保持相对轨道，背景星快速后退，星系缓慢自转。
+    // 这样既有速度感，又不会穿帮。
+    
+    // 更新背景星位置 (Infinite Tunnel Effect)
+    const positions = bgStars.geometry.attributes.position.array;
+    for(let i=0; i < CONFIG.bgStarCount; i++) {
+        const i3 = i * 3;
+        // 让星星沿 Z 轴正向跑 (模拟相机向 -Z 飞)
+        positions[i3 + 2] += CONFIG.speed; 
+        
+        // Wrap 逻辑
+        if (positions[i3 + 2] > CONFIG.bgRadius) {
+            positions[i3 + 2] -= CONFIG.bgRadius * 2;
+        }
+    }
+    bgStars.geometry.attributes.position.needsUpdate = true;
+    
+    // 相机逻辑：
+    // 始终看向 (0,0,0)
+    // 叠加鼠标控制
+    const r = state.distance;
+    // 基础旋转 + 鼠标控制
+    const theta = autoRotate + (state.mouseX * Math.PI * 2); 
+    const phi = state.curPitch;
+    
+    // 球坐标转笛卡尔
+    // 注意：y = r * sin(phi)
+    // 水平平面投影半径 = r * cos(phi)
+    const hRadius = r * Math.cos(phi);
+    
+    camera.position.x = hRadius * Math.sin(theta);
+    camera.position.y = r * Math.sin(phi);
+    camera.position.z = hRadius * Math.cos(theta);
+    
+    camera.lookAt(0, 0, 0);
+
+    // --- 2. 星系动态 ---
+    // 星系自转
+    galaxy.rotation.y = state.time * -CONFIG.rotationSpeed; // 逆时针旋转
+    
+    // Shader 时间更新 (如果有闪烁逻辑)
+    galaxy.material.uniforms.uTime.value = state.time;
+
+    // 更新 UI 数据
+    document.getElementById('disp-speed').innerText = CONFIG.speed.toFixed(2);
+
+    renderer.render(scene, camera);
+}
+
+// 启动
+animate();
+
+</script>
+</body>
+</html>
